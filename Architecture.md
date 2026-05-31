@@ -1,6 +1,6 @@
 # Architecture
 
-NetUtil follows a clean MVVM structure with no third-party dependencies.
+NetUtil follows a clean MVVM structure with no third-party dependencies, optimized for Swift 6 and macOS 15+.
 
 ---
 
@@ -8,106 +8,99 @@ NetUtil follows a clean MVVM structure with no third-party dependencies.
 
 ```
 NetUtil/
-├── NetProbeApp.swift        # App entry point, ToolStore injection, window definitions
+├── NetUtilApp.swift         # App entry point, ToolStore injection
 ├── ContentView.swift        # NavigationSplitView sidebar + detail router
 │
 ├── Models/                  # Plain data types and service helpers
-│   ├── CertInfo.swift           # SSL certificate chain model (CertInfo, CertResult)
+│   ├── BandwidthMonitor.swift   # Real-time traffic sampler
+│   ├── CertInfo.swift           # SSL certificate chain model
 │   ├── DNSRecord.swift          # DNS record types
-│   ├── Exporter.swift           # NSSavePanel helper for CSV/text export
-│   ├── HTTPLatencyResult.swift  # HTTP phase timing model
-│   ├── HostHistory.swift        # Shared recent-host list (UserDefaults, max 10)
+│   ├── Exporter.swift           # PDF/CSV export engine
+│   ├── HostHistory.swift        # Shared recent-host list (UserDefaults)
 │   ├── NetworkInterface.swift   # getifaddrs() wrapper
-│   ├── PingResult.swift         # PingStats (min/avg/max/jitter/loss), PingSample
-│   ├── PortResult.swift         # PortResult + service name lookup table
-│   ├── RouteEntry.swift         # Routing table entry parser
-│   ├── ToolStore.swift          # App-level VM container (ObservableObject)
+│   ├── PingResult.swift         # PingStats and identifiable log lines
+│   ├── PortResult.swift         # PortResult + service lookup table
+│   ├── SpeedTestEngine.swift    # Parallel chunk download/upload logic
+│   ├── SystemMonitor.swift      # CPU/RAM gauge data source
+│   ├── ToolStore.swift          # App-level VM container (@Observable)
 │   └── TracerouteHop.swift      # Hop model with optional GeoInfo
 │
-├── ViewModels/              # @MainActor ObservableObject classes
-│   ├── DNSViewModel.swift
-│   ├── HTTPLatencyViewModel.swift   # URLSessionTaskMetrics delegate
-│   ├── MultiPingViewModel.swift     # PingSlot array, concurrent ping tasks
-│   ├── NetworkInterfaceViewModel.swift
-│   ├── PingViewModel.swift          # Process + Pipe → /sbin/ping
-│   ├── PortScanViewModel.swift      # withTaskGroup concurrent TCP probes
-│   ├── SSLInspectorViewModel.swift  # SecTrust chain extraction
-│   └── TracerouteViewModel.swift    # /usr/sbin/traceroute + geo lookup
+├── ViewModels/              # @MainActor @Observable classes
+│   ├── DNSViewModel.swift       # Dig process wrapper
+│   ├── HTTPLatencyViewModel.swift # URLSessionTaskMetrics integration
+│   ├── MultiPingViewModel.swift  # Concurrent PingSlot management
+│   ├── PortScanViewModel.swift   # withTaskGroup TCP probes
+│   ├── SSLInspectorViewModel.swift # SecTrust chain extraction
+│   └── TracerouteViewModel.swift # /usr/sbin/traceroute + geo lookup
 │
-└── Views/                   # SwiftUI views
-    ├── AboutView.swift
-    ├── BandwidthView.swift
-    ├── DNSView.swift
-    ├── HTTPLatencyView.swift
-    ├── HelpView.swift
-    ├── MenuBarView.swift
-    ├── MultiPingView.swift
-    ├── NetworkInterfaceView.swift
-    ├── PingView.swift
-    ├── PortScanView.swift
-    ├── RouteTableView.swift
-    ├── SSLInspectorView.swift
-    ├── SettingsView.swift
-    ├── TracerouteView.swift
-    ├── WhoisView.swift
-    └── WiFiInspectorView.swift
+├── Views/                   # SwiftUI views (Symmetrical layout)
+│   ├── DashboardView.swift      # Mission Dashboard
+│   ├── SettingsView.swift       # Tab-based settings router
+│   ├── ...                      # Individual tool views
+│   │
+│   ├── Components/              # Reusable modular subviews
+│   │   ├── StatCard.swift           # Standardized data cards
+│   │   ├── MultiPingSlotRow.swift   # Extracted row component
+│   │   └── ...                      # 10+ shared components
+│   │
+│   └── Settings/                # Fragmented settings panes
+│       ├── GeneralPane.swift
+│       ├── ThresholdsPane.swift
+│       └── ...
+│
+└── NetUtilTests/            # Native Xcode Unit Test Suite
 ```
 
 ---
 
 ## Key Design Decisions
 
-### 1. ToolStore — Process Persistence Across Navigation
+### 1. ToolStore — Process Persistence
 
-`ToolStore` is a `@MainActor ObservableObject` instantiated at app startup in `NetProbeApp` via `@StateObject`. It owns all active-probing ViewModels as `let` properties.
+`ToolStore` is a `@MainActor @Observable` singleton (via `@Environment`) instantiated at app startup. It owns all ViewModels, ensuring background tasks (like a long-running Ping) continue even when the user navigates to a different tool.
 
-```swift
-@StateObject private var tools = ToolStore()
-// ...
-ContentView().environmentObject(tools)
-```
+### 2. Observation Framework (Swift 6)
 
-Views receive VMs via `@ObservedObject` (not `@StateObject`) — they observe without owning. When the user navigates away, the view is destroyed but the VM and its running `Process` live on in `ToolStore`.
+NetUtil migrated from `ObservableObject` to the modern `@Observable` framework. This provides more granular UI updates and eliminates redundant re-renders.
 
-### 2. @MainActor Throughout
+### 3. Strict MainActor Isolation
 
-All ViewModels are `@MainActor`-isolated. Background work:
-- `Process` + `Pipe` → output read on `readabilityHandler` (background queue), results dispatched back via `Task { @MainActor in ... }`
-- `URLSession` delegate callbacks → `Task { @MainActor in ... }`
-- `withTaskGroup` port scanning → results published from `@MainActor` function
+All ViewModels and Model samplers are isolated to the `@MainActor`. Background work is handled via:
+- `Task.detached` or `nonisolated` static methods for parsing and I/O.
+- `withTaskGroup` for structured parallel operations (Port Scanner, Speed Test).
+- `readabilityHandler` callbacks that safely hop back to the Main Actor for state updates.
 
-### 3. Process + Pipe for CLI Tools
+### 4. GPU-Accelerated UI
 
-Ping, traceroute, dig, whois, and netstat are spawned as subprocesses. Output is read line-by-line via `fileHandleForReading.readabilityHandler` so the UI updates incrementally rather than waiting for the process to finish.
+Real-time data visualization is a core feature. All Swift Charts and Canvas-based sparklines utilize the `.drawingGroup()` modifier to offload rendering to the GPU, keeping the Main Thread responsive during high-frequency monitoring.
 
-### 4. No .badge() on Tagged List Rows
+### 5. Accessibility Inclusivity
 
-On macOS, applying `.badge()` after `.tag()` on rows in `List(selection:)` breaks tag propagation — clicks stop registering. The sidebar uses plain `Label(...).tag($0)` with no badge modifier.
+NetUtil is fully audited for VoiceOver. Key patterns include:
+- `.accessibilityElement(children: .combine)` on data cards to read titles and values together.
+- `.accessibilityValue()` for dynamic units (ms, Mbps).
+- Descriptive labels for all icon-only control buttons.
 
-### 5. SecTrustCopyCertificateChain (macOS 12+)
+### 6. Process + Pipe for CLI Wrapper
 
-Uses `SecTrustCopyCertificateChain` instead of the deprecated `SecTrustGetCertificateAtIndex` for certificate chain extraction.
-
-### 6. getifaddrs() for Bandwidth
-
-Polls `if_data.ifi_ibytes` / `ifi_obytes` each second and computes byte deltas. No `sudo` or elevated privileges required.
+Ping, Traceroute, and DNS tools wrap native macOS CLI binaries. Output is captured via `Pipe` and streamed in real-time, allowing results to appear incrementally without blocking.
 
 ---
 
 ## Data Flow
 
 ```
-User Input
+User Input (View)
     │
     ▼
-View (SwiftUI)
-    │ calls
-    ▼
-ViewModel (@MainActor ObservableObject)
+ViewModel (@MainActor)
     │ spawns
     ▼
-Process / URLSession / Network.framework
-    │ async result
+Background Operation (Process / TaskGroup / URLSession)
+    │ async results
     ▼
-@Published properties → View re-renders
+State Update (@Observable)
+    │ triggers
+    ▼
+GPU-Accelerated Re-render (View)
 ```
